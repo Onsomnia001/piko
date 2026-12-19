@@ -97,6 +97,7 @@ class PikoFileCachePool internal constructor(
     private var poolClosed = false
     private val paths = MutableStateFlow<Map<String, String>>(emptyMap())
     private val owners = mutableMapOf<String, MutableSet<String>>()
+        private val ownerPaths = mutableMapOf<String, String>()
     private val cleanupScope = CoroutineScope(scope.coroutineContext.minusKey(Job) + SupervisorJob())
 
     private class ClosingGate(
@@ -257,11 +258,17 @@ class PikoFileCachePool internal constructor(
         }
     }
 
-    private suspend fun pathOf(key: String): String = target(fileCacheName(key))
+    private suspend fun pathOf(
+        key: String,
+        cacheTarget: (suspend (String) -> String)? = null,
+    ): String {
+        if (cacheTarget != null) return cacheTarget(fileCacheName(key))
+        return paths.value[key] ?: target(fileCacheName(key))
+    }
 
     suspend fun remember(account: String, gcid: String, size: Long, owner: String, mediaId: String? = null) {
         val key = identity(account, gcid, size, mediaId)
-        val path = pathOf(key)
+        val path = paths.value[key] ?: pathOf(key)
         withKeyGate(key, path = path) {
             paths.update { it + (key to path) }
             owners.getOrPut(key) { mutableSetOf() }.add(owner)
@@ -318,9 +325,11 @@ class PikoFileCachePool internal constructor(
         retainForPlayback: Boolean = false,
         /** 供播放缓存明细展示的画质标签（如 Original / 1080P）。 */
         qualityLabel: String = "",
+        /** 本次下载目标存储的缓存路径；不传则用默认缓存目录。 */
+        targetOverride: (suspend (String) -> String)? = null,
     ): Lease {
         val key = identity(client.account, gcid, streamSize, mediaId)
-        val resolvedPath = pathOf(key)
+        val resolvedPath = pathOf(key, targetOverride)
         return withKeyGate(key, path = resolvedPath, waitForDiskReader = true) {
             if (poolClosed) throw CancellationException("File cache pool is closed")
             val old = entries[key]
@@ -391,13 +400,14 @@ class PikoFileCachePool internal constructor(
             if (retained) {
                 paths.update { it + (key to entry.store.path) }
                 owners.getOrPut(key) { mutableSetOf() }.add(owner)
+                ownerPaths[owner] = entry.store.path
             }
             Lease(entry) { release(entry) }.also { lease ->
                 lease.releaseInBackground = { cleanupScope.launch { lease.release() } }
             }
         }
     }
-
+    
     suspend fun progress(account: String, gcid: String, size: Long, mediaId: String? = null): Long {
         val key = identity(account, gcid, size, mediaId)
         val path = pathOf(key)
@@ -641,7 +651,7 @@ class PikoFileCachePool internal constructor(
     }
 
     private suspend fun discardKey(key: String, owner: String) {
-        val resolvedPath = pathOf(key)
+        val resolvedPath = ownerPaths[owner] ?: pathOf(key)
         val stillOwned = lock.withLock {
             unpin(key, owner)
             owners[key]?.isNotEmpty() == true
@@ -671,6 +681,7 @@ class PikoFileCachePool internal constructor(
             owners.remove(key)
             paths.update { it - key }
         }
+        ownerPaths.remove(owner)
     }
 
     /**
