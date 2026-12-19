@@ -24,30 +24,55 @@ class DesktopPikoDownloadStorage(
         directoryProvider = directoryProvider,
     )
 
+        /** 目标盘与缓存盘不同时，把临时缓存放到目标目录下的 .piko-cache，避免先写 C 盘再跨盘复制。 */
+    private fun effectiveCacheDirectory(): File {
+        val target = directory
+        val cacheRoot = cacheDirectory.toPath().toAbsolutePath().normalize().root
+        val targetRoot = target.toPath().toAbsolutePath().normalize().root
+        val sameVolume = cacheRoot != null &&
+            targetRoot != null &&
+            cacheRoot.toString().equals(targetRoot.toString(), ignoreCase = true)
+        return if (sameVolume) cacheDirectory else File(target, ".piko-cache")
+    }
+    
     override suspend fun cacheTarget(name: String): String = withContext(Dispatchers.IO) {
-        // Windows 统一使用顺序追加块包（.pack），且绝不回指旧目录里的稀疏 .data 文件，避免取消或清理时删除旧稀疏文件触发误报；
-        // macOS 与 Linux 继续使用稀疏文件（.data）。
+        val effectiveCache = effectiveCacheDirectory()
+        val legacyDirs = listOfNotNull(
+            legacyCacheDirectory,
+            cacheDirectory.takeIf {
+                it.toPath().toAbsolutePath().normalize() !=
+                    effectiveCache.toPath().toAbsolutePath().normalize()
+            },
+        )
+
+        // Windows 统一使用顺序追加块包（.pack），macOS 与 Linux 继续使用稀疏文件（.data）。
         if (usePackCache) {
-            val primary = cacheDirectory.resolve("$name.pack")
+            val primary = effectiveCache.resolve("$name.pack")
             if (!primary.exists()) {
-                val legacyPack = legacyCacheDirectory?.resolve("$name.pack")
-                if (legacyPack != null && legacyPack.isFile) {
-                    return@withContext legacyPack.absolutePath
+                for (dir in legacyDirs) {
+                    val legacyPack = dir.resolve("$name.pack")
+                    if (legacyPack.isFile) {
+                        return@withContext legacyPack.absolutePath
+                    }
                 }
             }
-            if (!cacheDirectory.isDirectory) cacheDirectory.mkdirs()
+            if (!effectiveCache.isDirectory) effectiveCache.mkdirs()
             return@withContext primary.absolutePath
         }
-        val primary = cacheDirectory.resolve("$name.data")
+
+        val primary = effectiveCache.resolve("$name.data")
         if (!primary.exists() && !File("${primary.path}.blocks").exists()) {
-            val legacy = legacyCacheDirectory?.resolve("$name.data")
-            if (legacy != null && (legacy.isFile || File("${legacy.path}.blocks").isFile)) {
-                return@withContext legacy.absolutePath
+            for (dir in legacyDirs) {
+                val legacy = dir.resolve("$name.data")
+                if (legacy.isFile || File("${legacy.path}.blocks").isFile) {
+                    return@withContext legacy.absolutePath
+                }
             }
         }
-        if (!cacheDirectory.isDirectory) cacheDirectory.mkdirs()
+        if (!effectiveCache.isDirectory) effectiveCache.mkdirs()
         primary.absolutePath
     }
+    
     private val directory: File get() = directoryProvider()
 
     override fun forDirectory(directory: String?): PikoDownloadStorage {
