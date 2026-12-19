@@ -15,7 +15,11 @@ class ClipboardLinkDetection {
     fun detect(text: String?): String? {
         if (text.isNullOrBlank() || text in detectedTexts) return null
         val links = extractLinks(text).filter {
-            it.key !in handledLinks && (it.isMagnet || InstantSheetState.findShareLink(it.uri) != null)
+            it.key !in handledLinks && (
+                it.isMagnet ||
+                    it.uri.startsWith("ed2k://", ignoreCase = true) ||
+                    InstantSheetState.findShareLink(it.uri) != null
+                )
         }
         if (links.isEmpty()) return null
         detectedTexts += text
