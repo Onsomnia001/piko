@@ -59,21 +59,18 @@ internal fun MainOutcomeEffects(
 
     val clipboardPlatform = LocalPikoPlatform.current
     val detectClipboard by services.preferences.autoDetectClipboardLinksFlow.collectAsStateWithLifecycle(initialValue = false)
-    val clipboardWindowFocused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(detectClipboard, clipboardWindowFocused, clipboardPlatform) {
-        if (detectClipboard && clipboardWindowFocused) {
+    LaunchedEffect(detectClipboard, clipboardPlatform) {
+        if (!detectClipboard) return@LaunchedEffect
+        while (true) {
             val links = ClipboardLinkDetection.session.detect(clipboardPlatform.readClipboardText())
             if (links != null) {
-                val result = rootSnackbar.showSnackbar(
-                    tr("检测到剪贴板中的链接", "Link detected in clipboard", "クリップボードにリンクがあります", "클립보드에서 링크 감지됨", "偵測到剪貼簿中的連結"),
-                    actionLabel = tr("解析", "Resolve", "解析", "분석", "解析"),
-                    withDismissAction = true,
-                )
-                if (result == SnackbarResult.ActionPerformed) latestOpenAddLink(links)
+                clipboardPlatform.bringMainWindowToFront()
+                latestOpenAddLink(links)
             }
+            kotlinx.coroutines.delay(800)
         }
     }
-
+    
     LaunchedEffect(services.uploadManager) {
         services.uploadManager.enqueued.collect { event ->
             if (event.account == services.driveRepository.currentAccount && !latestOnTransfersTab) {
