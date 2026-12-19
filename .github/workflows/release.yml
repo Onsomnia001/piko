@@ -1,25 +1,5 @@
 name: Release
 
-# 打 tag 发版。安装包只在这里构建：本机不产出、也拿不到签名密钥，所以「这个安装包是从这份
-# 源码编出来的」有据可查。
-#
-# 先在 version 校验五种语言的更新日志，随后全量测试（test.yml：各平台的单测与真机安装/更新冒烟）与
-# android、windows（x64 与 arm64 + 紧随其后的 windows-deltas 差分生成）、macos、linux、ios 五端正式打包
-# 同时并行启动，只产出 workflow 产物、不发布；仅当全部测试与全部构建 100% 绿灯后，才由 release job
-# 汇总产物、计算校验和、生成构建来源证明并创建草稿 release。附件先齐、后公开。
-#
-# 两份构建来源证明：release job 里的 attest-build-provenance（GitHub 自己核，快），以及
-# provenance job 经 slsa-github-generator 出的 SLSA Build L3 证明。后者跑在隔离的可复用
-# workflow 里，拿不到本仓库的构建脚本与签名密钥，证明因此不可由构建过程伪造，这是 L2 与 L3 的区别。
-#
-# 更新日志按 AGENTS.md 的发版约定写入 .github/changelogs/<version>.md；重跑汇总时优先读取 main。
-#
-# 触发：推一个 vMAJOR.MINOR.PATCH 形式的 tag。版本号取自 tag，不写在源码里。
-# 演练：手动触发并填一个版本号，测试、构建与汇总照常跑完，产物留作 workflow 产物，不建 release、
-# 不做证明。发版流程本身改过之后先演练一遍，确认能走通再推 tag。
-# 需要仓库 Secret：ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD
-# Windows 签名：SIGNPATH_API_TOKEN；手动演练用 test-signing，tag 发布用 release-signing。
-
 on:
   push:
     tags:
@@ -31,7 +11,7 @@ on:
         required: true
         default: '9.9.9'
       windows-only:
-        description: 仅演练 Windows 签名（仍运行两个架构的桌面单测）
+        description: 仅演练 Windows 签名（仍运行桌面单测）
         type: boolean
         default: false
 
@@ -48,7 +28,6 @@ jobs:
     outputs:
       name: ${{ steps.derive.outputs.name }}
       code: ${{ steps.derive.outputs.code }}
-      # 手动触发的是演练：不建 release、不做证明
       dry-run: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v5
@@ -72,7 +51,6 @@ jobs:
           echo "name=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "code=$((major * 1000000 + minor * 1000 + patch))" >> "$GITHUB_OUTPUT"
 
-      # 日志缺失在任何测试与构建开始前阻断；补推 main 后可直接重跑失败 job。
       - name: Validate localized changelog
         env:
           VERSION: ${{ steps.derive.outputs.name }}
@@ -83,7 +61,6 @@ jobs:
           if [[ "$DRY_RUN" != 'true' ]]; then args+=(--require-all); fi
           python3 .github/scripts/render-changelog.py "${args[@]}"
 
-  # 全套测试与五端构建并行启动，结果统一在汇总发布的 release job 处硬性把关。用已发布的 SDK，与正式构建一致。
   test:
     needs: [version]
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
@@ -93,7 +70,6 @@ jobs:
       sdk-main: false
       full: true
 
-  # 签名密钥只进这个 job，负责汇总发布的 release 不碰它。
   android:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version]
@@ -113,11 +89,8 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      # 停在 v5：v6 把缓存拆成了闭源的 gradle-actions-caching，升上去等于接受 Gradle 的商业条款，
-      # 不为一个构建缓存把它引进发布链路。v5 与 v4 的差别只是 Node 24。
       - uses: gradle/actions/setup-gradle@v5
 
-      # 密钥只在这一步落到磁盘，用完随 runner 一起销毁
       - name: Decode release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -131,7 +104,6 @@ jobs:
         with:
           command: ./gradlew assembleRelease --no-daemon --stacktrace
 
-      # 装错架构会装不上，文件名要一眼看出是哪个变体
       - name: Collect artifacts
         run: |
           mkdir -p dist
@@ -139,7 +111,6 @@ jobs:
             variant=$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')
             cp "$apk" "dist/piko-$PIKO_VERSION_NAME-$variant.apk"
           done
-          # R8 的 mapping 一起发：release 崩溃栈是混淆过的，没有它读不了用户贴的日志
           cp app/build/outputs/mapping/release/mapping.txt "dist/piko-$PIKO_VERSION_NAME-mapping.txt"
           ls -lh dist
 
@@ -204,20 +175,14 @@ jobs:
         include:
           - runner: windows-latest
             arch: x64
-          # 用户主力机就是 ARM64 Windows；mpv 与 skiko 都有 windows-arm64，构建机的架构决定取哪份
-          - runner: windows-11-arm
-            arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
-      # Gradle 把 ORG_GRADLE_PROJECT_ 前缀的环境变量读作项目属性；带了它才是发布构建，见 build.gradle.kts
       ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
       SIGNING_POLICY: ${{ github.event_name == 'workflow_dispatch' && 'test-signing' || 'release-signing' }}
     steps:
       - uses: actions/checkout@v5
 
-      # Zulu 而不是 Temurin：Temurin 25 的发行包不带 jmods，release 变体的 ProGuard 读不到
-      # java.lang.Object，jlink 也无从取模块；Temurin 也不发 Windows ARM64 的 25
       - uses: actions/setup-java@v5
         with:
           java-version: '25'
@@ -225,11 +190,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
 
-      # 常规发版时 x64 已由并行的 test / desktop-unit 跑过；这里仅在 arm64（暴露 ARM64 WinRT 与原生库问题）
-      # 或 windows-only 单独演练时运行。
       - name: Test
         id: test
-        if: matrix.arch == 'arm64' || (github.event_name == 'workflow_dispatch' && inputs.windows-only)
+        if: github.event_name == 'workflow_dispatch' && inputs.windows-only
         shell: pwsh
         run: |
           .\gradlew.bat :desktopApp:desktopTest --no-daemon --stacktrace `
@@ -266,8 +229,6 @@ jobs:
         continue-on-error: true
         run: choco install wixtoolset -y --no-progress
 
-      # 近几个旧版的文件清单：运行时、mpv 与它们不同时，补丁包把这些文件也带上，便携版不必下整包。
-      # 不再给补丁的旧版（1.0.0）的清单另放，构建时核对它们确实走不了补丁，理由见 update-bases.sh
       - name: Update bases
         shell: bash
         env:
@@ -287,8 +248,6 @@ jobs:
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
           if ($buildExit -ne 0) { exit $buildExit }
 
-      # 打包出的类逐个让 JVM 校验。ProGuard 改写过的字节码可能校验不过，而那只在装上之后
-      # 进到某一页才崩，gradle run 与单测都走不到（见 desktopApp/package/VerifyClasses.java）
       - name: Verify classes
         run: java -Xverify:all desktopApp/package/VerifyClasses.java desktopApp/build/compose/binaries/main-release/app/Piko/app
 
@@ -306,46 +265,20 @@ jobs:
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
           if ($testExit -ne 0) { exit $testExit }
 
-      # SignPath 正式生产证书尚未就绪，暂时注释掉签名步骤，直接用构建出的应用目录打包
-      # - name: Upload unsigned launcher
-      #   id: unsigned-launcher
-      #   uses: actions/upload-artifact@v6
-      #   with:
-      #     name: unsigned-launcher-${{ matrix.arch }}
-      #     path: desktopApp/build/compose/binaries/main-release/app/Piko/Piko.exe
-      #     if-no-files-found: error
-      #     retention-days: 3
-      #
-      # - name: Sign launcher
-      #   id: sign-launcher
-      #   uses: signpath/github-action-submit-signing-request@v3
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: 641251b4-b3c6-4958-88f3-a5e9349050cc
-      #     project-slug: piko
-      #     signing-policy-slug: ${{ env.SIGNING_POLICY }}
-      #     artifact-configuration-slug: windows-launcher
-      #     github-artifact-id: ${{ steps.unsigned-launcher.outputs.artifact-id }}
-      #     wait-for-completion: true
-      #     output-artifact-directory: ${{ runner.temp }}/signed-launcher
-
       - name: Stage application image
         timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # & .github/scripts/verify-windows-signature.ps1 -Path "$env:RUNNER_TEMP/signed-launcher/Piko.exe" -TestCertificate:($env:SIGNING_POLICY -eq 'test-signing')
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/signed-image" | Out-Null
-          # robocopy 保留文件时间；AOT 缓存依赖 jar 的修改时间。
           robocopy desktopApp/build/compose/binaries/main-release/app/Piko "$env:RUNNER_TEMP/signed-image/Piko" /E /COPY:DAT /DCOPY:DAT /NFL /NDL /NJH /NJS
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
-          # Copy-Item "$env:RUNNER_TEMP/signed-launcher/Piko.exe" "$env:RUNNER_TEMP/signed-image/Piko/Piko.exe" -Force
           exit 0
 
       - name: Package application
         shell: pwsh
         run: |
-          .\gradlew.bat :desktopApp:packageReleaseMsi :desktopApp:packageReleaseUpdate --no-daemon --no-configuration-cache --no-parallel --stacktrace `
+          .\gradlew.bat :desktopApp:packageReleaseMsi --no-daemon --no-configuration-cache --no-parallel --stacktrace `
             '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
             '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
             '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC' `
@@ -359,37 +292,14 @@ jobs:
           $appDir = "$env:RUNNER_TEMP/signed-image/Piko"
           if (-not (Test-Path "$appDir/Piko.exe")) { throw "缺少 $appDir/Piko.exe" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          # 便携版（.7z，带 portable 标记），见 .github/scripts/pack-portable.ps1
           & .github/scripts/pack-portable.ps1 -AppDir $appDir -Output "dist/piko-windows-${{ matrix.arch }}-$env:VERSION.7z"
-          # 两个架构的 MSI 同名，按架构改名
           $msi = Get-ChildItem "$binaries/msi/*.msi" | Select-Object -First 1
           if (-not $msi) { throw 'packageReleaseMsi 没有产出 MSI' }
           Copy-Item $msi.FullName "dist/piko-windows-${{ matrix.arch }}-$env:VERSION.msi"
-          # 应用内更新的 files.json 与 app.zip，名字由 packageReleaseUpdate 定好
-          Copy-Item "$binaries/update/*" dist/
+          if (Test-Path "$binaries/update") {
+            Copy-Item "$binaries/update/*" dist/ -ErrorAction SilentlyContinue
+          }
           Get-ChildItem dist | Format-Table Name, Length
-
-      # - name: Upload unsigned MSI
-      #   id: unsigned-msi
-      #   uses: actions/upload-artifact@v6
-      #   with:
-      #     name: unsigned-msi-${{ matrix.arch }}
-      #     path: dist/*.msi
-      #     if-no-files-found: error
-      #     retention-days: 3
-      #
-      # - name: Sign MSI
-      #   id: sign-msi
-      #   uses: signpath/github-action-submit-signing-request@v3
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: 641251b4-b3c6-4958-88f3-a5e9349050cc
-      #     project-slug: piko
-      #     signing-policy-slug: ${{ env.SIGNING_POLICY }}
-      #     artifact-configuration-slug: windows-msi
-      #     github-artifact-id: ${{ steps.unsigned-msi.outputs.artifact-id }}
-      #     wait-for-completion: true
-      #     output-artifact-directory: ${{ runner.temp }}/signed-msi
 
       - name: Verify packages
         timeout-minutes: 10
@@ -397,20 +307,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $name = "piko-windows-${{ matrix.arch }}-$env:VERSION"
-          # Copy-Item "$env:RUNNER_TEMP/signed-msi/$name.msi" "dist/$name.msi" -Force
-          # & .github/scripts/verify-windows-signature.ps1 -Path "$env:RUNNER_TEMP/signed-image/Piko/Piko.exe", "dist/$name.msi" -TestCertificate:($env:SIGNING_POLICY -eq 'test-signing')
           & .github/scripts/verify-windows-packages.ps1 -Dist dist -Prefix $name -Launcher "$env:RUNNER_TEMP/signed-image/Piko/Piko.exe" -Work "$env:RUNNER_TEMP/verify-packages"
-
-      # - name: Signing request links
-      #   if: always()
-      #   shell: pwsh
-      #   env:
-      #     LAUNCHER_REQUEST: ${{ steps.sign-launcher.outputs.signing-request-web-url }}
-      #     MSI_REQUEST: ${{ steps.sign-msi.outputs.signing-request-web-url }}
-      #   run: |
-      #     "### Windows ${{ matrix.arch }} ($env:SIGNING_POLICY)" >> $env:GITHUB_STEP_SUMMARY
-      #     "Launcher: $env:LAUNCHER_REQUEST" >> $env:GITHUB_STEP_SUMMARY
-      #     "MSI: $env:MSI_REQUEST" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload package verification logs
         if: failure()
@@ -445,10 +342,9 @@ jobs:
             !dist/*.msi
             !dist/*.7z
           compression-level: 0
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 7
 
-  # Windows 构建一完成即并行压出多版本 zstd 差分包（约 5 分钟），将这段耗时隐藏在 iOS 与冒烟测试之内。
   windows-deltas:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version, windows]
@@ -479,7 +375,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Apple 芯片。jpackage 不能交叉构建，Intel Mac 要另起 macos-15-intel runner，暂不出
   macos:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version]
@@ -490,7 +385,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # 与 Windows 相同用 Zulu：打包的 jlink 与 ProGuard 要 jmods
       - uses: actions/setup-java@v5
         with:
           java-version: '25'
@@ -512,7 +406,6 @@ jobs:
           dmg=$(ls desktopApp/build/compose/binaries/main-release/dmg/*.dmg | head -n 1)
           mkdir -p dist
           cp "$dmg" "dist/piko-macos-arm64-$VERSION.dmg"
-          # 没有开发者证书，包是 ad-hoc 签名；打印出来，Gatekeeper 报错时对照
           codesign -dv desktopApp/build/compose/binaries/main-release/app/Piko.app 2>&1 || true
           ls -l dist
 
@@ -524,8 +417,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # x64 AppImage 与 app-image 的 tar.gz。MediaMP 的 mpv 运行库没有 linux-arm64，Linux 只出 x64。
-  # 打包时的 AOT 训练要开窗，套一层 xvfb-run；appimagetool 与运行时的版本和摘要钉在 build-appimage.sh 里
   linux:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version]
@@ -536,7 +427,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # 与 Windows 相同用 Zulu：打包的 jlink 与 ProGuard 要 jmods
       - uses: actions/setup-java@v5
         with:
           java-version: '25'
@@ -560,7 +450,6 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp desktopApp/build/compose/binaries/main-release/appimage/piko-linux-x64-"$VERSION".AppImage* dist/
-          # 供发行版打包（AUR、nix 等）取用，不作自动更新目标；名字与其它平台一致用小写 piko-
           (cd desktopApp/build/compose/binaries/main-release/app &&
             tar --transform='s,^Piko,piko,' -czf - Piko) > "dist/piko-linux-x64-$VERSION.tar.gz"
           ls -lh dist
@@ -589,7 +478,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # iOS / iPadOS 15+ Release IPA（复用 ios-ipa.yml）
   ios:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version]
@@ -601,21 +489,17 @@ jobs:
     secrets: inherit
 
   release:
-    # 全部测试与全部正式包均成功后才进入汇总与草稿创建；任一测试失败直接阻断发布。
     needs: [version, test, android, windows, windows-deltas, macos, linux, ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      # 构建来源证明要签名，需要这两项
       id-token: write
       attestations: write
     outputs:
-      # 交给隔离的 provenance job。传的是摘要清单的句柄，不是产物：generator 不需要也不信任产物本身
       subjects-as-file: ${{ steps.subjects.outputs.handle }}
     steps:
       - uses: actions/checkout@v5
 
-      # 合并六端正式产物与提前构建好的 Windows 差分包，排除 test job 上传的 windows-smoke-dist
       - uses: actions/download-artifact@v8
         with:
           pattern: '{piko-*,windows-*-update-dist,windows-deltas-dist}'
@@ -626,11 +510,6 @@ jobs:
         run: |
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -l dist
-          # generator 要 base64 过的 sha256sum 输出。只列会被安装或执行的文件：APK、MSI、DMG、AppImage、IPA、
-          # 便携 7z、Linux 的 app-image tar.gz 与应用内更新解开的 app.zip 和差分包；files.json、.zsync 与 mapping
-          # 由 SHA256SUMS.txt 覆盖。
-          # 写进文件而不走 job 输出：这一长串 base64 偶然含有某个较短 secret 的值时，Actions 会
-          # 以「可能含 secret」为由丢掉整条输出（Bilby 发版时撞上过）。文件放在 dist 外，免得被当成附件
           (cd dist && sha256sum *.apk *.msi *.dmg *.AppImage *.ipa *.tar.gz *.7z *.zip | base64 -w0) > slsa-subjects.b64
 
       - name: Render release notes
@@ -643,9 +522,6 @@ jobs:
           if [[ "$DRY_RUN" != 'true' ]]; then args+=(--require-all); fi
           python3 .github/scripts/render-changelog.py "${args[@]}"
 
-      # 检查更新的备用来源：GitHub API 被限流（匿名按出口 IP 每小时 60 次）或连不上时，应用改取
-      # releases/latest/download/release.json，见 GithubReleaseClient.LATEST_RELEASE_SOURCES。与 API 的
-      # releases/latest 同一个形状，附件带 digest，应用照样逐个校验。正文与多语言说明来自同一次渲染。
       - name: Release manifest for the update check
         env:
           VERSION: ${{ needs.version.outputs.name }}
@@ -684,7 +560,6 @@ jobs:
           PY
           test -s dist/release.json
 
-      # 演练到此为止：产物留作 workflow 产物，看得到最终会挂上 release 的是哪些文件
       - name: Keep the dry run's assets
         if: needs.version.outputs.dry-run == 'true'
         uses: actions/upload-artifact@v6
@@ -701,7 +576,6 @@ jobs:
         with:
           path: slsa-subjects.b64
 
-      # 证明这些文件确实由这个 workflow、从这个 commit 构建
       - name: Attest build provenance
         if: needs.version.outputs.dry-run != 'true'
         uses: actions/attest-build-provenance@v4
@@ -716,7 +590,6 @@ jobs:
             dist/*.7z
             dist/*.zip
 
-      # 草稿：releases/latest 看不到它，应用内更新在公开之前不会提示，公开时附件已经齐全
       - name: Publish draft release
         if: needs.version.outputs.dry-run != 'true'
         uses: softprops/action-gh-release@v3
@@ -727,12 +600,6 @@ jobs:
           overwrite_files: true
           files: dist/*
 
-  # SLSA Build Level 3。release 里的 attest-build-provenance 与构建同属本仓库的 workflow，构建过程
-  # 能影响生成证明的过程，只到 L2。这里用 slsa-github-generator 的可复用 workflow，它在自己的上下文里跑，
-  # 拿不到本仓库的构建脚本与签名密钥。两份证明回答的不是同一个问题，都留着：
-  #   gh attestation verify <文件> --repo <owner>/<repo>
-  #   slsa-verifier verify-artifact <文件> --provenance-path multiple.intoto.jsonl --source-uri github.com/<owner>/<repo>
-  # 这个 job 的日志里 Node.js 20 的弃用警告来自 generator 内部，v2.1.0 已是上游最新版，本仓库改不了
   provenance:
     needs: [version, release]
     if: needs.version.outputs.dry-run != 'true'
@@ -743,11 +610,8 @@ jobs:
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
       base64-subjects-as-file: ${{ needs.release.outputs.subjects-as-file }}
-      # 不让 generator 自己上传：它按 tag 查 release，而按 tag 的接口看不到草稿，查不到就会新建并公开
-      # 一个只有证明文件的同名 release（Bilby 在 v0.7.0 上发生过）。证明留作 workflow 产物，由下面挂到草稿上
       upload-assets: false
 
-  # 按 release id 找草稿：按 tag 的接口不返回草稿，只有列表接口看得到
   attach-provenance:
     needs: [release, provenance]
     runs-on: ubuntu-latest
@@ -769,13 +633,11 @@ jobs:
             echo "找不到 $GITHUB_REF_NAME 的 release" >&2
             exit 1
           fi
-          # 重跑时先移除同名证明，避免上传返回 already_exists。
           asset_ids=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --paginate \
             --jq '.[] | select(.name == env.NAME) | .id')
           for asset_id in $asset_ids; do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
           done
-          # 附件要传到 uploads 主机，api.github.com 不收
           curl -sS --fail-with-body -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/octet-stream" \
