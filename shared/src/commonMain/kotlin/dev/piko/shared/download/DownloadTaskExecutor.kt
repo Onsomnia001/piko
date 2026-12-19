@@ -592,6 +592,8 @@ internal class DownloadTaskExecutor(
             } else {
                 task.parentId
             }
+            
+            val targetStorageForCache = store.storageFor(task)
             lease = fileCachePool.acquire(
                 client = client,
                 fileId = task.fileId,
@@ -604,6 +606,7 @@ internal class DownloadTaskExecutor(
                 owner = taskId,
                 mediaId = task.mediaId,
                 streamSize = task.totalBytes,
+                                targetOverride = { name -> targetStorageForCache.cacheTarget(name) },
             )
             val entry = lease.entry
             val importLegacyPrefix = !task.sparseCache && task.mediaId == null && task.downloadedBytes > 0L
