@@ -328,6 +328,27 @@ class DesktopPikoPlatform(
         runCatching { Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null) }
     }
 
+        override fun bringMainWindowToFront() {
+        val window = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
+            ?: java.awt.Window.getWindows().firstOrNull { it.isVisible && it is java.awt.Frame }
+            ?: java.awt.Window.getWindows().firstOrNull { it.isVisible }
+            ?: return
+        if (window is java.awt.Frame && (window.extendedState and java.awt.Frame.ICONIFIED) != 0) {
+            window.extendedState = window.extendedState and java.awt.Frame.ICONIFIED.inv()
+        }
+        window.isVisible = true
+        window.isAlwaysOnTop = true
+        window.toFront()
+        window.requestFocus()
+        window.isAlwaysOnTop = false
+        if (Desktop.isDesktopSupported()) {
+            val desktop = Desktop.getDesktop()
+            if (desktop.isSupported(Desktop.Action.APP_REQUEST_FOREGROUND)) {
+                desktop.requestForeground(true)
+            }
+        }
+    }
+
     override val localFiles: LocalFileActions = object : LocalFileActions {
         override fun thumbnailModel(path: String): Any? {
             if (path.isBlank()) return null
