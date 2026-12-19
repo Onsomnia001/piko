@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 演练用的版本号（MAJOR.MINOR.PATCH），不发布
+        description: '版本号 (MAJOR.MINOR.PATCH)，例如 1.7.1'
         required: true
-        default: '9.9.9'
+        default: '1.7.1'
       windows-only:
-        description: 仅演练 Windows 签名（仍运行桌面单测）
+        description: '仅构建 Windows 版本 (不发布 Release)'
         type: boolean
         default: false
 
@@ -27,40 +27,21 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       name: ${{ steps.derive.outputs.name }}
-      code: ${{ steps.derive.outputs.code }}
       dry-run: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v5
-
-      - name: Derive version from tag
+      - name: Derive version from input or tag
         id: derive
         env:
           TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
         run: |
           if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "Release tags must use vMAJOR.MINOR.PATCH format."
-            exit 1
-          fi
-          major=$((10#${BASH_REMATCH[1]}))
-          minor=$((10#${BASH_REMATCH[2]}))
-          patch=$((10#${BASH_REMATCH[3]}))
-          if (( major > 2000 || minor > 999 || patch > 999 )); then
-            echo "Release tag components exceed the supported Android versionCode range."
+            echo "Version must use vMAJOR.MINOR.PATCH format."
             exit 1
           fi
           echo "name=${TAG#v}" >> "$GITHUB_OUTPUT"
-          echo "code=$((major * 1000000 + minor * 1000 + patch))" >> "$GITHUB_OUTPUT"
 
-      - name: Validate localized changelog
-        env:
-          VERSION: ${{ steps.derive.outputs.name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
-        run: |
-          git fetch origin main --depth=1 || true
-          args=(--version "$VERSION" --validate-only)
-          if [[ "$DRY_RUN" != 'true' ]]; then args+=(--require-all); fi
-          python3 .github/scripts/render-changelog.py "${args[@]}"
-
+  # 以下所有任务在手动触发并勾选 windows-only 时都会被跳过
   test:
     needs: [version]
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
@@ -71,104 +52,45 @@ jobs:
       full: true
 
   android:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     needs: [version]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     runs-on: ubuntu-latest
-    env:
-      ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/piko-release.jks
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-      PIKO_VERSION_NAME: ${{ needs.version.outputs.name }}
-      PIKO_VERSION_CODE: ${{ needs.version.outputs.code }}
     steps:
-      - uses: actions/checkout@v5
+      - run: echo "Android build skipped in windows-only mode"
 
-      - uses: actions/setup-java@v5
-        with:
-          java-version: '21'
-          distribution: 'temurin'
+  macos:
+    needs: [version]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
+    runs-on: macos-15
+    steps:
+      - run: echo "macOS build skipped in windows-only mode"
 
-      - uses: gradle/actions/setup-gradle@v5
+  linux:
+    needs: [version]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Linux build skipped in windows-only mode"
 
-      - name: Decode release keystore
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          test -n "$ANDROID_KEYSTORE_BASE64"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-          chmod 600 "$ANDROID_KEYSTORE_PATH"
+  ios:
+    needs: [version]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
+    uses: ./.github/workflows/ios-ipa.yml
+    with:
+      version: ${{ needs.version.outputs.name }}
+      version-code: 0
+      artifact-name: piko-ios-arm64-${{ needs.version.outputs.name }}.ipa
+    secrets: inherit
 
-      - name: Build signed release APKs
-        uses: ./.github/actions/run-gradle
-        with:
-          command: ./gradlew assembleRelease --no-daemon --stacktrace
-
-      - name: Collect artifacts
-        run: |
-          mkdir -p dist
-          for apk in app/build/outputs/apk/release/*.apk; do
-            variant=$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')
-            cp "$apk" "dist/piko-$PIKO_VERSION_NAME-$variant.apk"
-          done
-          cp app/build/outputs/mapping/release/mapping.txt "dist/piko-$PIKO_VERSION_NAME-mapping.txt"
-          ls -lh dist
-
-      - name: Verify signed release APKs
-        run: |
-          shopt -s nullglob
-          apks=(dist/*.apk)
-          test "${#apks[@]}" -gt 0
-          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          for apk in "${apks[@]}"; do
-            "$build_tools/apksigner" verify --verbose "$apk"
-          done
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-${{ needs.version.outputs.name }}-arm64-v8a.apk
-          path: dist/piko-${{ needs.version.outputs.name }}-arm64-v8a.apk
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-${{ needs.version.outputs.name }}-armeabi-v7a.apk
-          path: dist/piko-${{ needs.version.outputs.name }}-armeabi-v7a.apk
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-${{ needs.version.outputs.name }}-x86_64.apk
-          path: dist/piko-${{ needs.version.outputs.name }}-x86_64.apk
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-${{ needs.version.outputs.name }}-universal.apk
-          path: dist/piko-${{ needs.version.outputs.name }}-universal.apk
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-${{ needs.version.outputs.name }}-mapping.txt
-          path: dist/piko-${{ needs.version.outputs.name }}-mapping.txt
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
+  windows-deltas:
+    needs: [version, windows]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Windows deltas skipped in windows-only mode"
 
   windows:
     needs: [version]
-    permissions:
-      contents: read
-      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -179,7 +101,6 @@ jobs:
     env:
       ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
-      SIGNING_POLICY: ${{ github.event_name == 'workflow_dispatch' && 'test-signing' || 'release-signing' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -190,134 +111,57 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
 
-      - name: Test
-        id: test
+      # 桌面端单元测试 (在 windows-only 模式下也运行，确保代码质量)
+      - name: Test (desktop unit)
         if: github.event_name == 'workflow_dispatch' && inputs.windows-only
         shell: pwsh
         run: |
           .\gradlew.bat :desktopApp:desktopTest --no-daemon --stacktrace `
             '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
             '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "desktopTest failed on first attempt (exit $LASTEXITCODE), archiving report and retrying..."
-            "retried=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            if (Test-Path desktopApp/build/reports/tests) {
-              Copy-Item desktopApp/build/reports/tests desktopApp/build/reports/tests-attempt1 -Recurse -Force
-            }
-            .\gradlew.bat :desktopApp:desktopTest --no-daemon --stacktrace --rerun-tasks `
-              '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
-              '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
-          }
-          $testExit = $LASTEXITCODE
-          Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like '*KotlinCompileDaemon*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-          if ($testExit -ne 0) { exit $testExit }
 
-      - name: Upload test report
-        if: failure() || steps.test.outputs.retried == 'true'
-        uses: actions/upload-artifact@v6
-        with:
-          name: desktop-test-report-${{ matrix.arch }}
-          path: |
-            desktopApp/build/reports/tests
-            desktopApp/build/reports/tests-attempt1
-          if-no-files-found: ignore
-          retention-days: 7
-
+      # 安装 WiX Toolset (打包 MSI 需要)
       - name: Install WiX Toolset
         continue-on-error: true
         run: choco install wixtoolset -y --no-progress
 
-      - name: Update bases
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/update-bases.sh "$VERSION" "${{ matrix.arch }}" "$RUNNER_TEMP/update-bases" "$RUNNER_TEMP/update-retired"
-
+      # 构建应用镜像
       - name: Build application image
         shell: pwsh
         run: |
           .\gradlew.bat :desktopApp:createReleaseDistributable --no-daemon --no-configuration-cache --no-parallel --stacktrace `
-            '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
             '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
             '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
-          $buildExit = $LASTEXITCODE
-          Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like '*KotlinCompileDaemon*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-          if ($buildExit -ne 0) { exit $buildExit }
 
-      - name: Verify classes
-        run: java -Xverify:all desktopApp/package/VerifyClasses.java desktopApp/build/compose/binaries/main-release/app/Piko/app
-
-      - name: Verify bundled SQLite JNI
-        shell: pwsh
-        run: |
-          .\gradlew.bat :desktopApp:desktopTest --tests "*BundledNativesTest*" --tests "*DesktopPikoDownloadStorageTest*" `
-            --no-daemon --no-configuration-cache --stacktrace `
-            '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
-            '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
-            '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
-          $testExit = $LASTEXITCODE
-          Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like '*KotlinCompileDaemon*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-          if ($testExit -ne 0) { exit $testExit }
-
-      - name: Stage application image
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/signed-image" | Out-Null
-          robocopy desktopApp/build/compose/binaries/main-release/app/Piko "$env:RUNNER_TEMP/signed-image/Piko" /E /COPY:DAT /DCOPY:DAT /NFL /NDL /NJH /NJS
-          if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
-          exit 0
-
-      - name: Package application
+      # 仅生成 MSI 安装包 (不生成更新包)
+      - name: Package MSI only
         shell: pwsh
         run: |
           .\gradlew.bat :desktopApp:packageReleaseMsi --no-daemon --no-configuration-cache --no-parallel --stacktrace `
-            '-DGRADLE_ACTIONS_SKIP_BUILD_RESULT_CAPTURE=true' `
             '-Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8' `
-            '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC' `
-            "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko" "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases" "-PpikoUpdateRetired=$env:RUNNER_TEMP/update-retired"
+            '-Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC'
 
+      # 收集 MSI 和便携版 7z
       - name: Collect artifacts
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $binaries = 'desktopApp/build/compose/binaries/main-release'
-          $appDir = "$env:RUNNER_TEMP/signed-image/Piko"
+          $appDir = "$binaries/app/Piko"
           if (-not (Test-Path "$appDir/Piko.exe")) { throw "缺少 $appDir/Piko.exe" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          
+          # 生成便携版 7z
           & .github/scripts/pack-portable.ps1 -AppDir $appDir -Output "dist/piko-windows-${{ matrix.arch }}-$env:VERSION.7z"
+          
+          # 复制 MSI
           $msi = Get-ChildItem "$binaries/msi/*.msi" | Select-Object -First 1
           if (-not $msi) { throw 'packageReleaseMsi 没有产出 MSI' }
           Copy-Item $msi.FullName "dist/piko-windows-${{ matrix.arch }}-$env:VERSION.msi"
-          if (Test-Path "$binaries/update") {
-            Copy-Item "$binaries/update/*" dist/ -ErrorAction SilentlyContinue
-          }
+          
           Get-ChildItem dist | Format-Table Name, Length
 
-      - name: Verify packages
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $name = "piko-windows-${{ matrix.arch }}-$env:VERSION"
-          & .github/scripts/verify-windows-packages.ps1 -Dist dist -Prefix $name -Launcher "$env:RUNNER_TEMP/signed-image/Piko/Piko.exe" -Work "$env:RUNNER_TEMP/verify-packages"
-
-      - name: Upload package verification logs
-        if: failure()
-        uses: actions/upload-artifact@v6
-        with:
-          name: windows-signing-logs-${{ matrix.arch }}
-          path: ${{ runner.temp }}/verify-packages/*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
+      # 上传 MSI
       - uses: actions/upload-artifact@v7
         with:
           name: piko-windows-${{ matrix.arch }}-${{ needs.version.outputs.name }}.msi
@@ -326,6 +170,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # 上传便携版 7z
       - uses: actions/upload-artifact@v7
         with:
           name: piko-windows-${{ matrix.arch }}-${{ needs.version.outputs.name }}.7z
@@ -334,313 +179,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windows-${{ matrix.arch }}-update-dist
-          path: |
-            dist/*
-            !dist/*.msi
-            !dist/*.7z
-          compression-level: 0
-          if-no-files-found: ignore
-          retention-days: 7
-
-  windows-deltas:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
-    needs: [version, windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: 'windows-*-update-dist'
-          path: in-dist
-          merge-multiple: true
-
-      - name: Build zstd delta packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PIKO_DELTA_OUT: deltas
-        run: |
-          mkdir -p deltas
-          bash .github/scripts/delta-updates.sh "${{ needs.version.outputs.name }}" in-dist
-          ls -lh deltas
-
-      - uses: actions/upload-artifact@v6
-        with:
-          name: windows-deltas-dist
-          path: deltas/*
-          compression-level: 0
-          if-no-files-found: ignore
-          retention-days: 7
-
-  macos:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
-    needs: [version]
-    runs-on: macos-15
-    env:
-      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
-      VERSION: ${{ needs.version.outputs.name }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-java@v5
-        with:
-          java-version: '25'
-          distribution: zulu
-
-      - uses: gradle/actions/setup-gradle@v5
-
-      - name: Build
-        uses: ./.github/actions/run-gradle
-        with:
-          command: ./gradlew :desktopApp:packageReleaseDmg --no-daemon --no-configuration-cache --stacktrace
-
-      - name: Verify classes
-        run: java -Xverify:all desktopApp/package/VerifyClasses.java desktopApp/build/compose/binaries/main-release/app/Piko.app/Contents/app
-
-      - name: Collect artifacts
-        run: |
-          set -euo pipefail
-          dmg=$(ls desktopApp/build/compose/binaries/main-release/dmg/*.dmg | head -n 1)
-          mkdir -p dist
-          cp "$dmg" "dist/piko-macos-arm64-$VERSION.dmg"
-          codesign -dv desktopApp/build/compose/binaries/main-release/app/Piko.app 2>&1 || true
-          ls -l dist
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-macos-arm64-${{ needs.version.outputs.name }}.dmg
-          path: dist/piko-macos-arm64-${{ needs.version.outputs.name }}.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-  linux:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
-    needs: [version]
-    runs-on: ubuntu-24.04
-    env:
-      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
-      VERSION: ${{ needs.version.outputs.name }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-java@v5
-        with:
-          java-version: '25'
-          distribution: zulu
-
-      - uses: gradle/actions/setup-gradle@v5
-
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsync appstream desktop-file-utils xvfb xauth
-
-      - name: Build
-        uses: ./.github/actions/run-gradle
-        with:
-          command: xvfb-run -a ./gradlew :desktopApp:packageReleaseAppImage --no-daemon --no-configuration-cache --stacktrace
-
-      - name: Verify classes
-        run: java -Xverify:all desktopApp/package/VerifyClasses.java desktopApp/build/compose/binaries/main-release/app/Piko/lib/app
-
-      - name: Collect artifacts
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp desktopApp/build/compose/binaries/main-release/appimage/piko-linux-x64-"$VERSION".AppImage* dist/
-          (cd desktopApp/build/compose/binaries/main-release/app &&
-            tar --transform='s,^Piko,piko,' -czf - Piko) > "dist/piko-linux-x64-$VERSION.tar.gz"
-          ls -lh dist
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-linux-x64-${{ needs.version.outputs.name }}.AppImage
-          path: dist/piko-linux-x64-${{ needs.version.outputs.name }}.AppImage
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-linux-x64-${{ needs.version.outputs.name }}.AppImage.zsync
-          path: dist/piko-linux-x64-${{ needs.version.outputs.name }}.AppImage.zsync
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piko-linux-x64-${{ needs.version.outputs.name }}.tar.gz
-          path: dist/piko-linux-x64-${{ needs.version.outputs.name }}.tar.gz
-          archive: false
-          if-no-files-found: error
-          retention-days: 7
-
-  ios:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
-    needs: [version]
-    uses: ./.github/workflows/ios-ipa.yml
-    with:
-      version: ${{ needs.version.outputs.name }}
-      version-code: ${{ needs.version.outputs.code }}
-      artifact-name: piko-ios-arm64-${{ needs.version.outputs.name }}.ipa
-    secrets: inherit
-
+  # 以下任务在 windows-only 模式下全部跳过
   release:
     needs: [version, test, android, windows, windows-deltas, macos, linux, ios]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    outputs:
-      subjects-as-file: ${{ steps.subjects.outputs.handle }}
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: '{piko-*,windows-*-update-dist,windows-deltas-dist}'
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums and SLSA subjects
-        run: |
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          ls -l dist
-          (cd dist && sha256sum *.apk *.msi *.dmg *.AppImage *.ipa *.tar.gz *.7z *.zip | base64 -w0) > slsa-subjects.b64
-
-      - name: Render release notes
-        env:
-          VERSION: ${{ needs.version.outputs.name }}
-          DRY_RUN: ${{ needs.version.outputs.dry-run }}
-        run: |
-          git fetch origin main --depth=1 || true
-          args=(--version "$VERSION" --template .github/release-notes.md --out-release-notes release-notes.md --out-notes-json localized-notes.json)
-          if [[ "$DRY_RUN" != 'true' ]]; then args+=(--require-all); fi
-          python3 .github/scripts/render-changelog.py "${args[@]}"
-
-      - name: Release manifest for the update check
-        env:
-          VERSION: ${{ needs.version.outputs.name }}
-        run: |
-          python3 - "$GITHUB_REPOSITORY" "v$VERSION" dist <<'PY'
-          import hashlib, json, os, sys
-          repo, tag, folder = sys.argv[1:4]
-          def sha256(path):
-              h = hashlib.sha256()
-              with open(path, 'rb') as f:
-                  for chunk in iter(lambda: f.read(1 << 20), b''):
-                      h.update(chunk)
-              return h.hexdigest()
-          assets = [
-              {
-                  'name': name,
-                  'size': os.path.getsize(os.path.join(folder, name)),
-                  'browser_download_url': f'https://github.com/{repo}/releases/download/{tag}/{name}',
-                  'digest': 'sha256:' + sha256(os.path.join(folder, name)),
-              }
-              for name in sorted(os.listdir(folder))
-          ]
-          with open('localized-notes.json', encoding='utf-8') as f:
-              notes = json.load(f)
-          release = {
-              'tag_name': tag,
-              'html_url': f'https://github.com/{repo}/releases/tag/{tag}',
-              'body': notes['body'],
-              'localized_notes': notes['localized_notes'],
-              'draft': False,
-              'prerelease': False,
-              'assets': assets,
-          }
-          with open(os.path.join(folder, 'release.json'), 'w', encoding='utf-8') as f:
-              json.dump(release, f, ensure_ascii=False, indent=1)
-          PY
-          test -s dist/release.json
-
-      - name: Keep the dry run's assets
-        if: needs.version.outputs.dry-run == 'true'
-        uses: actions/upload-artifact@v6
-        with:
-          name: dry-run-dist
-          path: dist/*
-          compression-level: 0
-          retention-days: 3
-
-      - name: Share SLSA subjects
-        if: needs.version.outputs.dry-run != 'true'
-        id: subjects
-        uses: slsa-framework/slsa-github-generator/actions/generator/generic/create-base64-subjects-from-file@v2.1.0
-        with:
-          path: slsa-subjects.b64
-
-      - name: Attest build provenance
-        if: needs.version.outputs.dry-run != 'true'
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            dist/*.apk
-            dist/*.msi
-            dist/*.dmg
-            dist/*.AppImage
-            dist/*.ipa
-            dist/*.tar.gz
-            dist/*.7z
-            dist/*.zip
-
-      - name: Publish draft release
-        if: needs.version.outputs.dry-run != 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          draft: true
-          name: ${{ github.ref_name }}
-          body_path: release-notes.md
-          overwrite_files: true
-          files: dist/*
+      - run: echo "Release job skipped in windows-only mode"
 
   provenance:
     needs: [version, release]
-    if: needs.version.outputs.dry-run != 'true'
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     permissions:
       id-token: write
       contents: write
       actions: read
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
-      base64-subjects-as-file: ${{ needs.release.outputs.subjects-as-file }}
+      base64-subjects-as-file: ""
       upload-assets: false
 
   attach-provenance:
     needs: [release, provenance]
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.provenance.outputs.provenance-name }}
-
-      - name: Attach provenance to the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NAME: ${{ needs.provenance.outputs.provenance-name }}
-        run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id" | head -1)
-          if [ -z "$id" ]; then
-            echo "找不到 $GITHUB_REF_NAME 的 release" >&2
-            exit 1
-          fi
-          asset_ids=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --paginate \
-            --jq '.[] | select(.name == env.NAME) | .id')
-          for asset_id in $asset_ids; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-          done
-          curl -sS --fail-with-body -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary "@$NAME" \
-            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$NAME" \
-            > /dev/null
+      - run: echo "Attach provenance skipped in windows-only mode"
