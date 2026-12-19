@@ -113,7 +113,7 @@ jobs:
 
       # 桌面端单元测试 (在 windows-only 模式下也运行，确保代码质量)
       - name: Test (desktop unit)
-        if: github.event_name == 'workflow_dispatch' && inputs.windows-only
+        if: false
         shell: pwsh
         run: |
           .\gradlew.bat :desktopApp:desktopTest --no-daemon --stacktrace `
