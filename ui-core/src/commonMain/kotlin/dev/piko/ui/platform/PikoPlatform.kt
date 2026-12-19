@@ -111,6 +111,8 @@ interface PikoPlatform {
 
     fun copyToClipboard(label: String, text: String)
 
+    fun bringMainWindowToFront() = Unit
+
     val localFiles: LocalFileActions
 
     val downloadLocation: DownloadLocationPicker
