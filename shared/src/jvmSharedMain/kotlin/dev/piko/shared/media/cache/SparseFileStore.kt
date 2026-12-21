@@ -330,13 +330,47 @@ internal class SparseFileStore(
         flush()
     }
 
-    override suspend fun exportTo(destination: String) {
+    override suspend fun exportTo(destination: String) = withContext(NonCancellable + Dispatchers.IO) {
+        val to = File(destination)
+        if (file.canonicalPath == to.canonicalPath) return@withContext
+
         val expectedSize = size
-        val canClone = heldBytes.value == expectedSize && file.isFile && file.length() == expectedSize
+        val complete = heldBytes.value == expectedSize && file.isFile && file.length() == expectedSize
+
+        // 下载完整且在同一磁盘：直接改名成最终视频文件，不复制、不双写、不占双倍空间
+        if (complete) {
+            val sourceRoot = runCatching { file.canonicalFile.toPath().root }.getOrNull()
+            val destRoot = runCatching { to.canonicalFile.toPath().root }.getOrNull()
+            val sameVolume = sourceRoot != null && destRoot != null &&
+                sourceRoot.toString().equals(destRoot.toString(), ignoreCase = true)
+            if (sameVolume) {
+                persistence.cancelAndJoin()
+                ioLock.write {
+                    synchronized(lock) {
+                        if (!closed) {
+                            closed = true
+                            runCatching { closeHandlesLocked() }
+                        }
+                    }
+                }
+                val tempBitmap = File("$path.blocks.tmp")
+                if (tempBitmap.exists()) tempBitmap.delete()
+                val bitmapFile = File("$path.blocks")
+                if (bitmapFile.exists()) bitmapFile.delete()
+                to.parentFile?.mkdirs()
+                try {
+                    Files.move(file.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Exception) {
+                    Files.move(file.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                return@withContext
+            }
+        }
+
         exportCachedFile(
             source = path,
             destination = destination,
-            expectedCloneSize = expectedSize.takeIf { canClone },
+            expectedCloneSize = expectedSize.takeIf { complete },
         )
     }
 
