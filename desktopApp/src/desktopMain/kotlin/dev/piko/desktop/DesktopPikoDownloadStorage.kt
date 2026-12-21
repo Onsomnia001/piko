@@ -11,7 +11,7 @@ class DesktopPikoDownloadStorage(
     private val cacheDirectory: File = PikoHome.downloadCacheRoot.toFile(),
     private val legacyCacheDirectory: File? = PikoHome.root.resolve("download-cache").toFile()
         .takeIf { it.toPath().toAbsolutePath().normalize() != cacheDirectory.toPath().toAbsolutePath().normalize() },
-    private val usePackCache: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true),
+    private val usePackCache: Boolean = false,
     private val directoryProvider: () -> File,
 ) : PikoDownloadStorage {
     constructor(
@@ -20,30 +20,17 @@ class DesktopPikoDownloadStorage(
     ) : this(
         cacheDirectory = cacheDirectory,
         legacyCacheDirectory = null,
-        usePackCache = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true),
+        usePackCache = false,
         directoryProvider = directoryProvider,
     )
-
-    private var cacheInTargetDirectory: Boolean = false
 
     private val directory: File get() = directoryProvider()
 
     override suspend fun cacheTarget(name: String): String = withContext(Dispatchers.IO) {
         val suffix = if (usePackCache) ".pack" else ".data"
-        if (cacheInTargetDirectory) {
-            val targetDir = directory
-            if (!targetDir.isDirectory) targetDir.mkdirs()
-            return@withContext targetDir.resolve("$name$suffix").absolutePath
-        }
-        val primary = cacheDirectory.resolve("$name$suffix")
-        if (!primary.exists()) {
-            val legacyPack = legacyCacheDirectory?.resolve("$name$suffix")
-            if (legacyPack != null && legacyPack.isFile) {
-                return@withContext legacyPack.absolutePath
-            }
-        }
-        if (!cacheDirectory.isDirectory) cacheDirectory.mkdirs()
-        primary.absolutePath
+        val targetDir = directory
+        if (!targetDir.isDirectory) targetDir.mkdirs()
+        targetDir.resolve("$name$suffix").absolutePath
     }
 
     override fun forDirectory(directory: String?): PikoDownloadStorage {
@@ -54,10 +41,9 @@ class DesktopPikoDownloadStorage(
             legacyCacheDirectory = legacyCacheDirectory,
             usePackCache = usePackCache,
             directoryProvider = { target },
-        ).apply { cacheInTargetDirectory = true }
+        )
     }
 
-    // File.resolve 在 Windows 上也认 / 分隔的相对路径
     override fun pathFor(fileName: String): String = directory.resolve(fileName).absolutePath
 
     override suspend fun downloadTarget(fileName: String): String = withContext(Dispatchers.IO) {
@@ -86,7 +72,6 @@ class DesktopPikoDownloadStorage(
 
     override suspend fun pruneEmptyFolders(folder: String) = withContext(Dispatchers.IO) {
         val root = directory.resolve(folder)
-        // 自底向上：子文件夹先删空，上级才删得掉
         if (root.isDirectory) root.walkBottomUp().filter { it.isDirectory }.forEach { it.delete() }
     }
 }
